@@ -1,0 +1,6 @@
+{
+  "Numbering": {
+    "source": "src/core/formats/numbering.ts",
+    "functions": ["validId", "wrap", "stepId", "markerNextId"]
+  }
+}
