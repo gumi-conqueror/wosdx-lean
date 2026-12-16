@@ -1,38 +1,62 @@
-// Owner-only Lean audit of woslicer-dx core. See README.md.
+// Lean audit of woslicer-dx core. See README.md.
 // Usage: node run.mjs [--core <checkout>] [--samples <count>] [--seed <number>]
-// Exit code: 0 pass, 1 fail, 2 stale (nothing failed, but a target was not checked).
-// The audit reads core and never writes to it.
+// Exit code: 0 pass, 1 fail, 2 stale (nothing failed, but a target was not checked),
+// 3 the audit could not run. The audit reads core and never writes to it.
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import ts from 'typescript';
 import { extract, leanName, leanString, Unsupported } from './extract.mjs';
 
-const here = dirname(fileURLToPath(import.meta.url));
-const { values: opts } = parseArgs({
-  options: {
-    core: { type: 'string', default: join(here, '..', 'core') },
-    samples: { type: 'string', default: '400' },
-    seed: { type: 'string', default: '1' },
-  },
-});
-const core = resolve(opts.core);
-const ts = loadTypeScript();
-const targets = JSON.parse(readFileSync(join(here, 'targets.json'), 'utf8'));
-const gen = join(here, 'Audit', 'Gen');
+const USAGE = 'Usage: node run.mjs [--core <checkout>] [--samples <count>] [--seed <number>]';
 const STANDARD_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot.sound']);
 const SEVERITY = ['pass', 'stale', 'fail'];
-mkdirSync(gen, { recursive: true });
+const here = dirname(fileURLToPath(import.meta.url));
+const gen = join(here, 'Audit', 'Gen');
+const opts = options();
+const core = opts.core;
 
-const head = git('rev-parse', '--short', 'HEAD');
-const branch = git('branch', '--show-current') || 'detached';
-console.log(`Lean audit of ${core} ${head ? `@ ${head} (${branch})` : '(not a git checkout)'}`);
-let state = 'pass';
-for (const [module, target] of Object.entries(targets)) state = worse(state, await audit(module, target));
-console.log({ pass: '\nPASS', fail: '\nFAIL', stale: '\nSTALE: a target was not checked' }[state]);
-process.exit({ pass: 0, fail: 1, stale: 2 }[state]);
+main().catch((error) => stop(error?.stack ?? String(error)));
+
+async function main() {
+  if (!existsSync(join(core, 'package.json'))) stop(`No core checkout at ${core}. Give its path with --core.`);
+  const targets = JSON.parse(readFileSync(join(here, 'targets.json'), 'utf8'));
+  mkdirSync(gen, { recursive: true });
+  const head = git('rev-parse', '--short', 'HEAD');
+  const branch = git('branch', '--show-current') || 'detached';
+  console.log(`Lean audit of ${core} ${head ? `@ ${head} (${branch})` : '(not a git checkout)'}`);
+  let state = 'pass';
+  for (const [module, target] of Object.entries(targets)) state = worse(state, await audit(module, target));
+  console.log({ pass: '\nPASS', fail: '\nFAIL', stale: '\nSTALE: a target was not checked' }[state]);
+  process.exit({ pass: 0, fail: 1, stale: 2 }[state]);
+}
+
+function options() {
+  let values;
+  try {
+    ({ values } = parseArgs({
+      options: {
+        core: { type: 'string', default: join(here, '..', 'core') },
+        samples: { type: 'string', default: '400' },
+        seed: { type: 'string', default: '1' },
+      },
+    }));
+  } catch (error) {
+    stop(`${error.message}\n${USAGE}`);
+  }
+  const samples = Number(values.samples);
+  const seed = Number(values.seed);
+  if (!Number.isInteger(samples) || samples < 1 || !Number.isInteger(seed))
+    stop(`--samples takes a positive integer and --seed an integer.\n${USAGE}`);
+  return { core: resolve(values.core), samples, seed };
+}
+
+function stop(message) {
+  console.error(message);
+  process.exit(3);
+}
 
 async function audit(module, target) {
   console.log(`\n${module}  ${target.source}`);
@@ -95,7 +119,7 @@ async function audit(module, target) {
   note(`building ${theorems.length} theorems (a cold build can take a few minutes)`);
   const build = lake('build', `Audit.${module}`);
   const broken = new Map();
-  const problem = new RegExp(`^(error|warning): Audit/${module}\\.lean:(\\d+):\\d+: (.*)$`, 'gm');
+  const problem = new RegExp(`^(error|warning): (?:\\.[\\\\/])*Audit[\\\\/]${module}\\.lean:(\\d+):\\d+: (.*)$`, 'gm');
   for (const [, level, line, message] of build.out.matchAll(problem)) {
     if (level === 'warning' && !/declaration uses .sorry./.test(message)) continue;
     const owner = theorems.findLast((t) => t.start <= Number(line));
@@ -135,11 +159,11 @@ async function sample(text, source, model) {
   if (/^\s*(import\s|export\s.*\sfrom\s)/m.test(outputText))
     throw new Unsupported(`${source} imports other modules; the samples take a module without imports`);
   const impl = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`);
-  const rand = mulberry32(Number(opts.seed));
+  const rand = mulberry32(opts.seed);
   const pool = integerPool(model.literals, rand);
   const cases = [];
   for (const sig of model.signatures.filter((s) => s.exported))
-    for (const args of tuples(sig.params, pool, rand, Number(opts.samples))) {
+    for (const args of tuples(sig.params, pool, rand, opts.samples)) {
       const call = [leanName(sig.name), ...args.map((a, i) => leanValue(a, sig.params[i]))].join(' ');
       cases.push({ call, want: outcome(() => impl[sig.name](...args)) });
     }
@@ -240,24 +264,13 @@ function worse(a, b) {
 
 function lake(...args) {
   const p = spawnSync('lake', args, { cwd: here, encoding: 'utf8', maxBuffer: 256 << 20 });
-  if (p.error) throw new Error(`cannot run lake (${p.error.message}); README.md says how to install Lean`);
+  if (p.error) stop(`Cannot run lake (${p.error.message}). README.md tells how to install Lean.`);
   return { ok: p.status === 0, out: `${p.stdout ?? ''}${p.stderr ?? ''}` };
 }
 
 function git(...args) {
   const p = spawnSync('git', ['-C', core, ...args], { encoding: 'utf8' });
   return p.status === 0 ? p.stdout.trim() : '';
-}
-
-function loadTypeScript() {
-  for (const dir of [core, join(here, '..', 'core')]) {
-    try {
-      return createRequire(join(dir, 'package.json'))('typescript');
-    } catch {
-      // Try the next checkout.
-    }
-  }
-  throw new Error('TypeScript not found: run npm install in core');
 }
 
 function mulberry32(seed) {
