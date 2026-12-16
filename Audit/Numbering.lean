@@ -35,8 +35,8 @@ theorem restricted_step_roundtrip (id d : Int)
 
 set_option maxHeartbeats 4000000 in
 /-- In extended numbering, a step and the opposite step return to the start, for all
-1296 numbers and every step that `stepId` accepts. Before core e1b070b, a step near
-2^53 lost precision here. -/
+1296 numbers and every step that `stepId` accepts. The audit found a precision loss
+near 2^53 here: see Findings in README.md. -/
 theorem extended_step_roundtrip (id d : Int) (h0 : 0 ≤ id) (h1 : id < 1296)
     (hd1 : -9007199254740991 ≤ d) (hd2 : d ≤ 9007199254740991) :
     (stepId id d .extended >>= fun r => stepId r (-d) .extended) = .ok id := by

@@ -1,109 +1,139 @@
-# Lean 审计
+# wosdx-lean
 
-这个目录是 woslicer-dx core 的可选审计，只在本机由你运行。`run.mjs` 从 core 的 TypeScript 源码生成 Lean 模型，再检查两件事：模型和真实代码在抽样输入上结果相同；手写的定理对模型成立。
+A Lean 4 audit of [woslicer-dx](https://github.com/gumi-conqueror/woslicer-dx). `run.mjs` translates
+some pure integer functions of the core repository from TypeScript to Lean. Then it checks two
+things:
 
-目录放在所有仓库之外，不进 CI。其他贡献者不需要安装 Lean，也不需要知道它。目录本身是一个独立的本地 git 仓库，没有远端。
+- The Lean model gives the same results as the TypeScript code on sampled inputs.
+- The hand-written theorems about the model are true.
 
-## 运行
+The TypeScript source in core stays the only source. The Lean model is a build product, and each
+run makes it again.
 
-需要：
+The dependency goes in one direction. This repository reads a core checkout and never writes to
+it. Core does not refer to this repository, and core contributors do not need Lean.
 
-- elan。`lean-toolchain` 固定了 Lean 4.37.0。项目没有 Mathlib 等依赖，可以离线构建。
-- Node。
-- core 已经执行过 `npm install`。`run.mjs` 用 core 里的 `typescript` 包解析源码。
+## Requirements
 
-```sh
-node run.mjs                            # 审计 ../core 当前的工作区
-node run.mjs --core ../core-invariants  # 审计另一个检出或工作树
-```
+- [elan](https://github.com/leanprover/elan). The file `lean-toolchain` sets Lean 4.37.0. The
+  project uses no Mathlib and no other Lean package, so it builds offline after elan installs the
+  toolchain.
+- Node.js 26 or later.
+- A checkout of the core repository. The default location is `../core`.
 
-其他选项：`--samples <数量>` 是每个函数的样本数，默认 400；`--seed <数字>` 是随机种子，默认 1。
+## Run the audit
 
-首次运行约 90 s，大部分时间花在 `restricted_step_roundtrip` 的证明上。之后 Lake 复用结果：生成的模型和定理文件没变时，一次运行约 3 s。
+    npm ci
+    node run.mjs [--core <checkout>] [--samples <count>] [--seed <number>]
 
-退出码：0 表示 PASS，1 表示 FAIL，2 表示 STALE（没有失败项，但有目标没检查）。`run.mjs` 只读取 core，不写入。
+- `--core`: the core checkout to audit. The default is `../core`. It can be any branch or
+  worktree.
+- `--samples`: the number of sampled calls for each function. The default is 400. A function with
+  fewer argument combinations gets all of them.
+- `--seed`: the seed of the random samples. The default is 1, so two runs on the same code use
+  the same samples.
 
-## 读结果
+The first run took about 90 s on the test machine. Most of that time goes to the proof of
+`restricted_step_roundtrip`. Lake keeps the build, so a later run on unchanged code takes about
+3 s.
 
-通过时的输出：
+The exit code is:
 
-```
-Numbering  src/core/formats/numbering.ts
-  model    validId, wrap, stepId, markerNextId
-  samples  595 agree, 0 outside the model, 0 disagree
-  building 2 theorems (a cold build can take a few minutes)
-  proved   restricted_step_roundtrip
-  proved   extended_step_roundtrip
+- 0: PASS.
+- 1: FAIL. A sample or a theorem failed.
+- 2: STALE. Nothing failed, but the audit did not check a target.
+- 3: the audit could not run, for example because it found no core checkout.
 
-PASS
-```
+## Read the result
 
-- `model`：从源码抽取成 Lean 的函数。
-- `samples`：用同一组输入分别调用真实 TS 和 Lean 模型。`agree` 是结果相同。`outside the model` 是模型不作判断的输入，比如中间值超出 ±2^53。`disagree` 是结果不同。
-- `proved`：定理成立，而且只依赖 Lean 的三个标准公理（`propext`、`Classical.choice` 和 `Quot.sound`），没有 `sorry`。
+A run that passes prints:
 
-出问题时按下表处理：
+    Lean audit of /src/core @ 1a2b3c4 (dev)
 
-| 输出 | 含义 | 处理 |
+    Numbering  src/core/formats/numbering.ts
+      model    validId, wrap, stepId, markerNextId
+      samples  595 agree, 0 outside the model, 0 disagree
+      building 2 theorems (a cold build can take a few minutes)
+      proved   restricted_step_roundtrip
+      proved   extended_step_roundtrip
+
+    PASS
+
+- `model`: the functions that the extractor translated.
+- `samples`: the audit calls the real TypeScript and the Lean model with the same inputs. `agree`
+  counts equal results. `outside the model` counts inputs where the model makes no claim, for
+  example an intermediate value outside ±2^53. `disagree` counts different results.
+- `proved`: Lean accepted the proof, and the proof uses only the three standard axioms
+  `propext`, `Classical.choice` and `Quot.sound`. A `sorry` or an added `axiom` makes the
+  theorem fail.
+
+| Output | Cause | Action |
 |---|---|---|
-| `STALE model: … unsupported …` | core 的代码用了抽取器不支持的写法 | 扩展 `extract.mjs`，或删掉这个目标的定理。不要为此改 core |
-| `FAIL samples` | 模型和真实 TS 的结果不同，`extract.mjs` 或 `Audit/Js.lean` 有错 | 修 `extract.mjs` 或 `Audit/Js.lean` |
-| `FAIL theorem <名称>` | 定理在当前模型上不成立，或证明脚本失效 | 见下一节 |
-| `OUTSIDE` 行 | 模型不作判断的样本 | 检查 TS 在这些输入上是否依赖浮点舍入 |
+| `STALE model: … unsupported …` | The core code uses a form that the extractor does not translate. | Extend `extract.mjs`, or remove the theorems of the target. Do not change core for the audit. |
+| `FAIL samples` | The Lean model and the TypeScript code give different results. `extract.mjs` or `Audit/Js.lean` is wrong. | Correct `extract.mjs` or `Audit/Js.lean`. |
+| `FAIL theorem <name>` | The theorem is false for the current model, or its proof does not work any more. | Read [When a theorem fails](#when-a-theorem-fails). |
+| `OUTSIDE` lines | Samples where the model makes no claim. | Check if the TypeScript result depends on floating-point rounding for these inputs. |
 
-## 定理失败时
+## When a theorem fails
 
-样本一致时，先假定模型和代码一致。这时失败只有三种原因：
+If the samples agree, first assume that the model agrees with the code. Then the failure has one
+of three causes:
 
-1. 代码回归：行为确实错了。在 core 里修，并加一个普通测试，期望值来自手算。提交信息不提 Lean。e1b070b 就是这样处理的。
-2. 行为有意改变：定理的陈述过时了。改写或删除定理，git 保留旧版本。
-3. 证明脚本失效：行为没变，只是代码结构变了。有空再修证明，不急。
+1. A regression: the behavior of core is wrong. Correct it in core with an ordinary core test.
+   Take the expected values from hand calculations, as the core rules require. Do not refer to
+   this repository in that change.
+2. An intended change: the statement of the theorem is out of date. Change or remove the theorem.
+   Git keeps the old version.
+3. A broken proof: the behavior did not change, but the code structure did. Correct the proof when
+   you have time. The failure does not block a core release.
 
-`lake build Audit.<目标>` 显示完整报错。要区分第 1 种和后两种，在 core 里为可疑输入写一个具体的测试，或者在 Lean 文件里用 `#eval` 试几个输入。
+`lake build Audit.<Target>` shows the full Lean messages. To find the cause, test a suspect input
+in core, or evaluate the model in Lean with `#eval`.
 
-## 规则
+## Trusted base
 
-下面几条保证审计不拖慢别人，也不拖慢迭代：
+Lean checks the proofs. Lean does not check these items, and each result depends on them:
 
-- 不进 core：不加文件、依赖、npm 脚本或 CI，也不在 AGENTS.md 里提它。
-- 不为审计改 TS。抽取器不支持某种写法时，扩展抽取器，或者放弃这个目标。
-- 审计发现的问题，用 core 的普通测试锁住。CI 里的测试负责挡住回归，这里只负责发现。
-- 只给很少改动的领域事实写定理，比如编号规律、切片序号，以及 `.wos` 和 `.bmh` 的往返。界面状态、恢复数据和导出流程交给 core 的属性测试。
-- 失败不阻塞发布。失败是一个复查点，按“读结果”和“定理失败时”两节处理。
-- 每个 beta 发布前跑一次。改了 `targets.json` 列出的文件后，也可以跑。
+- `Audit/Js.lean`, the JavaScript number model. Each rule in the file gives its reason.
+- `extract.mjs`. Nothing proves the translator. The samples of each run check it on a set of
+  inputs.
+- The statement of each theorem. Lean proves the statement as written. If the statement is too
+  narrow or wrong, Lean cannot find that.
+- The version. A result applies only to the core commit and the working tree of that run.
 
-## 信任基础
+## Add a target
 
-Lean 只检查证明。下面几项 Lean 不检查，结论依赖它们：
+1. Add an entry to `targets.json`. The key is the Lean namespace and the name of the theorem
+   file. `source` is the path in the core checkout. `functions` lists the functions to
+   translate, each callee before its callers. `fuel` is optional. It limits the recursion depth
+   of a function that calls itself. The default is 4.
+2. Run `node run.mjs`. STALE means that the code is outside the subset that the extractor
+   translates. The header of `extract.mjs` describes the subset. Extend the extractor. If a new
+   operation needs a number rule, add the rule and its reason to `Audit/Js.lean`.
+3. Write the theorems in `Audit/<Target>.lean`. Import `Audit.Gen.<Target>` and `Audit.Lemmas`.
+   Put the theorems in `namespace <Target>`.
 
-- `Audit/Js.lean`：JavaScript 数字模型。每条规则的理由写在文件开头。
-- `extract.mjs`：翻译器本身没有证明。每次运行的样本比对是对它的抽查。
-- 定理的陈述：Lean 只保证写下的那句话成立。陈述写窄了或写错了，Lean 发现不了。
-- 版本：结果只对应运行时 core 的那个提交和工作区。
+The samples call only the exported functions. The source file of a target with samples must
+import no other module.
 
-## 文件
+## Files
 
-| 路径 | 内容 | 来源 |
+- `run.mjs`: the audit.
+- `extract.mjs`: the translator from a TypeScript subset to Lean.
+- `targets.json`: the source files and the functions to translate.
+- `Audit/Js.lean`: the JavaScript number model.
+- `Audit/Lemmas.lean`: rewrite rules for the proofs. Lean proves each rule.
+- `Audit/Fidelity.lean`: the comparison of the samples.
+- `Audit/<Target>.lean`: the theorems about one target.
+- `Audit/Gen/`: the models, samples and axiom checks that each run writes. Git ignores this
+  folder.
+
+## Findings
+
+| Date | Finding | Correction in core |
 |---|---|---|
-| `targets.json` | 要抽取的源文件和函数 | 手写 |
-| `extract.mjs` | TypeScript 子集到 Lean 的翻译器 | 手写 |
-| `run.mjs` | 审计入口 | 手写 |
-| `Audit/Js.lean` | JavaScript 数字模型 | 手写，属于信任基础 |
-| `Audit/Lemmas.lean` | 证明用的改写规则 | 手写，Lean 已证明 |
-| `Audit/Fidelity.lean` | 样本比对和输出 | 手写 |
-| `Audit/<目标>.lean` | 定理 | 手写 |
-| `Audit/Gen/` | 生成的模型、样本和公理检查 | 每次运行重新生成，不进 git |
+| 2026-12-16 | Extended numbering added the step before it reduced the step. Near 2^53 the sum was not exact: `stepId(2, 2 ** 53 - 1, 'extended')` returned 608 instead of 609. | `stepId` reduces the step first. The test "extended numbering stays exact at the largest accepted step" covers the correction. |
 
-## 加一个目标
+## License
 
-1. 在 `targets.json` 加一项。键名同时是 Lean 命名空间和定理文件名。`source` 是相对 core 的路径。`functions` 列出要抽取的函数，被调用的函数写在前面。`fuel` 可选，是自递归的展开上限，默认 4。
-2. 运行 `node run.mjs`。出现 STALE 时，说明代码超出了抽取器支持的子集，子集写在 `extract.mjs` 开头。扩展抽取器；新运算需要的数字规则写进 `Audit/Js.lean`，并写明理由。
-3. 在 `Audit/<目标>.lean` 写定理：导入 `Audit.Gen.<目标>` 和 `Audit.Lemmas`，放进 `namespace <目标>`。
-
-样本只调用导出的函数，而且源文件不能导入其他模块。
-
-## 发现记录
-
-| 日期 | 发现 | core 中的修复 |
-|---|---|---|
-| 2026-12-16 | extended 编号先相加再取模。步长接近 2^53 时，两数之和超出精确范围：`stepId(2, 2 ** 53 - 1, 'extended')` 返回 608，正确值是 609 | e1b070b，测试 `extended numbering stays exact at the largest accepted step` |
+The MIT License: see [LICENSE](LICENSE).
