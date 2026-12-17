@@ -32,6 +32,18 @@ export const leanString = (s) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"
  */
 export function extract(ts, { file, text, module, functions, fuel = 4 }) {
   const K = ts.SyntaxKind;
+  // JavaScript arithmetic and the Lean functions of Audit/Js.lean that model it.
+  const ARITHMETIC = new Map([
+    [K.PlusToken, 'Js.add'],
+    [K.MinusToken, 'Js.sub'],
+    [K.AsteriskToken, 'Js.mul'],
+    [K.PercentToken, 'Js.mod'],
+  ]);
+  // Compound assignments and the arithmetic operator that each applies.
+  const COMPOUND_ASSIGNMENT = new Map([
+    [K.PlusEqualsToken, K.PlusToken],
+    [K.MinusEqualsToken, K.MinusToken],
+  ]);
   const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
   const fail = (node, why) => {
     const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
@@ -201,15 +213,8 @@ export function extract(ts, { file, text, module, functions, fuel = 4 }) {
       const v = fresh(ctx);
       return { binds: [...l.binds, ...r.binds, [v, `${f} ${l.term} ${r.term}`]], term: v };
     };
+    if (ARITHMETIC.has(op)) return effect(ARITHMETIC.get(op));
     switch (op) {
-      case K.PlusToken:
-        return effect('Js.add');
-      case K.MinusToken:
-        return effect('Js.sub');
-      case K.AsteriskToken:
-        return effect('Js.mul');
-      case K.PercentToken:
-        return effect('Js.mod');
       case K.LessThanToken:
         return pure(`(decide (${l.term} < ${r.term}))`);
       case K.LessThanEqualsToken:
@@ -333,13 +338,13 @@ export function extract(ts, { file, text, module, functions, fuel = 4 }) {
     if (ts.isExpressionStatement(s)) {
       const e = s.expression;
       const op = ts.isBinaryExpression(e) ? e.operatorToken.kind : undefined;
-      if (op === K.EqualsToken || op === K.PlusEqualsToken || op === K.MinusEqualsToken) {
+      if (op === K.EqualsToken || COMPOUND_ASSIGNMENT.has(op)) {
         if (!ts.isIdentifier(e.left) || !ctx.vars.has(e.left.text)) fail(e, 'assignment target');
         const v = leanName(e.left.text);
         let x = ex(e.right, ctx);
         if (op !== K.EqualsToken) {
           const t = fresh(ctx);
-          x = { binds: [...x.binds, [t, `${op === K.PlusEqualsToken ? 'Js.add' : 'Js.sub'} ${v} ${x.term}`]], term: t };
+          x = { binds: [...x.binds, [t, `${ARITHMETIC.get(COMPOUND_ASSIGNMENT.get(op))} ${v} ${x.term}`]], term: t };
         }
         return bindAll(x.binds, `(let ${v} := ${x.term}; ${tr(rest, ctx)})`);
       }
