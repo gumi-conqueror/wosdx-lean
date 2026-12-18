@@ -1,5 +1,5 @@
 // Lean audit of woslicer-dx core. See README.md.
-// Usage: node run.mjs [--core <checkout>] [--samples <count>] [--seed <number>]
+// Usage: node run.mjs [--core <checkout>] [--samples <count>] [--seed <number>] [--tag]
 // Exit code: 0 pass, 1 fail, 2 stale (nothing failed, but a target was not checked),
 // 3 the audit could not run. The audit reads core and never writes to it.
 import { spawnSync } from 'node:child_process';
@@ -10,7 +10,7 @@ import { parseArgs } from 'node:util';
 import ts from 'typescript';
 import { extract, leanName, leanString, Unsupported } from './extract.mjs';
 
-const USAGE = 'Usage: node run.mjs [--core <checkout>] [--samples <count>] [--seed <number>]';
+const USAGE = 'Usage: node run.mjs [--core <checkout>] [--samples <count>] [--seed <number>] [--tag]';
 const STANDARD_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot.sound']);
 const SEVERITY = ['pass', 'stale', 'fail'];
 const here = dirname(fileURLToPath(import.meta.url));
@@ -23,6 +23,7 @@ main().catch((error) => stop(error?.stack ?? String(error)));
 async function main() {
   if (!existsSync(join(core, 'package.json'))) stop(`No core checkout at ${core}. Give its path with --core.`);
   const targets = JSON.parse(readFileSync(join(here, 'targets.json'), 'utf8'));
+  const release = opts.tag ? releaseTag(targets) : '';
   mkdirSync(gen, { recursive: true });
   const head = git('rev-parse', '--short', 'HEAD');
   const branch = git('branch', '--show-current') || 'detached';
@@ -30,7 +31,30 @@ async function main() {
   let state = 'pass';
   for (const [module, target] of Object.entries(targets)) state = worse(state, await audit(module, target));
   console.log({ pass: '\nPASS', fail: '\nFAIL', stale: '\nSTALE: a target was not checked' }[state]);
+  if (release && state === 'pass') tagRelease(release, head);
+  else if (release) console.log(`No tag: ${release} needs a PASS.`);
   process.exit({ pass: 0, fail: 1, stale: 2 }[state]);
+}
+
+// A tag of this repository names the core release that its audit passed on. The conditions are
+// checked before the audit, so that a long run does not end without the tag.
+function releaseTag(targets) {
+  const tag = git('describe', '--tags', '--exact-match', '--match', 'v[0-9]*', 'HEAD');
+  if (!tag) stop('--tag needs a core checkout at a release tag, such as v2.0.0-rc.1.');
+  const sources = Object.values(targets).map((target) => target.source);
+  if (git('status', '--porcelain', '--', ...sources)) stop(`--tag needs the target sources of ${tag} without changes.`);
+  if (gitIn(here, 'status', '--porcelain')) stop('--tag needs a checkout of this repository without changes.');
+  const tagged = gitIn(here, 'rev-parse', '--verify', '--quiet', `refs/tags/${tag}^{commit}`);
+  if (tagged && tagged !== gitIn(here, 'rev-parse', 'HEAD')) stop(`This repository has ${tag} at another commit.`);
+  return tag;
+}
+
+function tagRelease(tag, coreHead) {
+  if (gitIn(here, 'tag', '--list', tag)) return console.log(`${tag} is already on this commit.`);
+  const message = `Lean audit of woslicer-dx ${tag} (${coreHead}): PASS`;
+  const p = spawnSync('git', ['-C', here, 'tag', '--annotate', tag, '--message', message], { encoding: 'utf8' });
+  if (p.status !== 0) stop(`Cannot tag ${tag}: ${p.stderr.trim()}`);
+  console.log(`Tagged ${tag}. Push it with: git push origin ${tag}`);
 }
 
 function options() {
@@ -41,6 +65,7 @@ function options() {
         core: { type: 'string', default: join(here, '..', 'core') },
         samples: { type: 'string', default: '400' },
         seed: { type: 'string', default: '1' },
+        tag: { type: 'boolean', default: false },
       },
     }));
   } catch (error) {
@@ -50,7 +75,7 @@ function options() {
   const seed = Number(values.seed);
   if (!Number.isInteger(samples) || samples < 1 || !Number.isInteger(seed))
     stop(`--samples takes a positive integer and --seed an integer.\n${USAGE}`);
-  return { core: resolve(values.core), samples, seed };
+  return { core: resolve(values.core), samples, seed, tag: values.tag };
 }
 
 function stop(message) {
@@ -269,7 +294,11 @@ function lake(...args) {
 }
 
 function git(...args) {
-  const p = spawnSync('git', ['-C', core, ...args], { encoding: 'utf8' });
+  return gitIn(core, ...args);
+}
+
+function gitIn(dir, ...args) {
+  const p = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
   return p.status === 0 ? p.stdout.trim() : '';
 }
 

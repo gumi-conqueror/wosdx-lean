@@ -24,7 +24,7 @@ it. Core does not refer to this repository, and core contributors do not need Le
 ## Run the audit
 
     npm ci
-    node run.mjs [--core <checkout>] [--samples <count>] [--seed <number>]
+    node run.mjs [--core <checkout>] [--samples <count>] [--seed <number>] [--tag]
 
 - `--core`: the core checkout to audit. The default is `../core`. It can be any branch or
   worktree.
@@ -32,6 +32,8 @@ it. Core does not refer to this repository, and core contributors do not need Le
   fewer argument combinations gets all of them.
 - `--seed`: the seed of the random samples. The default is 1, so two runs on the same code use
   the same samples.
+- `--tag`: after a PASS, give this repository the release tag of the core checkout. See
+  [Tags](#tags).
 
 The first run took about 90 s on the test machine. Most of that time goes to the proof of
 `restricted_step_roundtrip`. Lake keeps the build, so a later run on unchanged code takes about
@@ -89,6 +91,22 @@ of three causes:
 
 `lake build Audit.<Target>` shows the full Lean messages. To find the cause, test a suspect input
 in core, or evaluate the model in Lean with `#eval`.
+
+## Tags
+
+The tags of this repository follow the release tags of core. The tag `v2.0.0-rc.1` marks the
+commit of this repository whose audit passed on core `v2.0.0-rc.1`.
+
+After a core release, run the audit on the release tag with `--tag`, then push the new tag:
+
+    git -C ../core worktree add --detach ../core-release v2.0.0-rc.1
+    node run.mjs --core ../core-release --tag
+    git push origin v2.0.0-rc.1
+    git -C ../core worktree remove ../core-release
+
+`--tag` stops before the audit when the core checkout is not at a release tag, when the target
+sources differ from the tag, or when this repository has uncommitted changes. A FAIL or STALE
+result makes no tag. If a later commit of this repository passes on that release, tag that commit.
 
 ## Trusted base
 
